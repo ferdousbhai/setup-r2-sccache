@@ -1,0 +1,49 @@
+name: Setup R2 sccache
+description: Install SHA-256 verified sccache for Cloudflare R2 (or S3) with credential-isolated daemon startup, 503 resilience, and Arch Linux sysroot isolation.
+author: Ferdous Bhai
+inputs:
+  bucket:
+    description: R2 or S3 bucket name (for example ci-sccache).
+    required: true
+  endpoint:
+    description: S3-compatible endpoint URL (for example https://<account-id>.r2.cloudflarestorage.com).
+    required: true
+  region:
+    description: S3 region (use "auto" for Cloudflare R2).
+    default: auto
+  key-prefix:
+    description: Optional key prefix inside the bucket (for example v1/).
+    default: v1/
+  access-key-id:
+    description: R2/S3 access key ID. Passed only to sccache --start-server and never exported to GITHUB_ENV.
+    default: ''
+  secret-access-key:
+    description: R2/S3 secret access key. Passed only to sccache --start-server and never exported to GITHUB_ENV.
+    default: ''
+  start-server:
+    description: Start the sccache daemon in this step (true, false, or auto = true when credentials are given). Set false for nested Docker/chroot builds that bind-mount sccache.
+    default: auto
+  run-as:
+    description: Optional Linux user (for example builder or tester) to start the sccache daemon as inside root container jobs.
+    default: ''
+  cmake-launcher:
+    description: Export CMAKE_C_COMPILER_LAUNCHER and CMAKE_CXX_COMPILER_LAUNCHER pointing to sccache.
+    default: 'false'
+  isolate-arch-sysroot:
+    description: When rustc's sysroot is /usr (Arch Linux), build /tmp/rust-sysroot with only rustlib and rustc/LLVM .so files so unrelated /usr/lib updates do not bust the Rust cache.
+    default: 'true'
+  version:
+    description: sccache release tag to install (default v0.21.0, verified against pinned SHA-256 checksums).
+    default: v0.21.0
+  summary:
+    description: Print sccache stats to the job summary and stop the daemon in the post step (true, false, or auto = same as start-server).
+    default: auto
+outputs:
+  sccache-path:
+    description: Absolute path to the installed sccache binary.
+  rustc-path:
+    description: Path to the isolated rustc wrapper when Arch sysroot isolation activated, otherwise empty.
+runs:
+  using: node24
+  main: src/main.mjs
+  post: src/post.mjs

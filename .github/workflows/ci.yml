@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - run: |
+          bash -n scripts/isolate-arch-rust-sysroot.sh
+          node --test tests/lib.test.mjs
+
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64
+            runner: ubuntu-latest
+          - name: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - name: Run action (nested mode, no credentials)
+        id: sccache
+        uses: ./
+        with:
+          bucket: test-bucket
+          endpoint: https://example.r2.cloudflarestorage.com
+          start-server: false
+          cmake-launcher: true
+      - name: Verify binary, env, and credential non-leakage
+        run: |
+          test -x "${{ steps.sccache.outputs.sccache-path }}"
+          "${{ steps.sccache.outputs.sccache-path }}" --version
+          test "$RUSTC_WRAPPER" = "${{ steps.sccache.outputs.sccache-path }}"
+          test "$CMAKE_C_COMPILER_LAUNCHER" = "${{ steps.sccache.outputs.sccache-path }}"
+          test "$CMAKE_CXX_COMPILER_LAUNCHER" = "${{ steps.sccache.outputs.sccache-path }}"
+          test "$SCCACHE_SKIP_CACHE_CHECK" = "1"
+          test "$SCCACHE_IGNORE_SERVER_IO_ERROR" = "1"
+          test "$CARGO_INCREMENTAL" = "0"
+          test -z "${AWS_ACCESS_KEY_ID:-}"
+          test -z "${AWS_SECRET_ACCESS_KEY:-}"
+
+  arch-sysroot:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 15
+    steps:
+      - run: pacman -Syu --noconfirm --needed rust git util-linux
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - run: useradd -m builder
+      - name: Run action in Arch container with fake credentials
+        id: sccache
+        uses: ./
+        with:
+          bucket: test-bucket
+          endpoint: https://127.0.0.1:1
+          access-key-id: fake-access-key
+          secret-access-key: fake-secret-key
+          run-as: builder
+      - name: Verify Arch sysroot isolation, credential scrubbing, and compilation
+        run: |
+          test "${{ steps.sccache.outputs.rustc-path }}" = "/tmp/rust-sysroot/bin/rustc"
+          test "$RUSTC" = "/tmp/rust-sysroot/bin/rustc"
+          test "$(/tmp/rust-sysroot/bin/rustc --print=sysroot)" = "/tmp/rust-sysroot"
+          test -z "${AWS_ACCESS_KEY_ID:-}"
+          test -z "${AWS_SECRET_ACCESS_KEY:-}"
+          # Confirm only rust/LLVM .so files are present in /tmp/rust-sysroot/lib
+          ls -la /tmp/rust-sysroot/lib
+          test ! -e /tmp/rust-sysroot/lib/libc.so.6
+          # Verify real compilation with local sccache daemon + isolated RUSTC
+          runuser -u builder -- "$RUSTC_WRAPPER" --stop-server >/dev/null 2>&1 || true
+          runuser -u builder -- bash -euo pipefail <<'EOF'
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          export SCCACHE_DIR="$tmp/cache"
+          unset SCCACHE_BUCKET SCCACHE_ENDPOINT SCCACHE_REGION SCCACHE_S3_KEY_PREFIX
+          "$RUSTC_WRAPPER" --start-server
+          mkdir -p "$tmp/proj/src"
+          printf '[package]\nname = "probe"\nversion = "0.1.0"\nedition = "2021"\n' > "$tmp/proj/Cargo.toml"
+          printf 'pub fn add(a: i32, b: i32) -> i32 { a + b }\n' > "$tmp/proj/src/lib.rs"
+          cargo build --manifest-path "$tmp/proj/Cargo.toml"
+          cargo clean --manifest-path "$tmp/proj/Cargo.toml"
+          cargo build --manifest-path "$tmp/proj/Cargo.toml"
+          stats=$("$RUSTC_WRAPPER" --show-stats)
+          echo "$stats"
+          grep -qE 'Cache hits \(Rust\)[[:space:]]+1$' <<< "$stats"
+          "$RUSTC_WRAPPER" --stop-server
+          EOF
